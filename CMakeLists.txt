@@ -6,3 +6,6 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 add_executable(dzolvask-server server/src/main.cpp)
 target_compile_options(dzolvask-server PRIVATE -Wall -Wextra)
+
+add_executable(dz client/src/dz.cpp)
+target_compile_options(dz PRIVATE -Wall -Wextra)
