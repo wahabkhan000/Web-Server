@@ -14,13 +14,15 @@
 #include <cstdlib>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 static volatile sig_atomic_t g_running = 1;
 static void on_signal(int) { g_running = 0; }
 
 static std::string g_dir = "data";
-static const unsigned long long kMaxFile = 1ULL << 40;  // 1 TiB
+static const unsigned long long kMaxFile = 1ULL << 40;
+static std::unordered_set<std::string> g_active;
 
 enum class St { Headers, Body, Respond, SendFile };
 enum class Flow { Wait, Close };
@@ -30,11 +32,14 @@ struct Conn {
     std::string in, out;
     size_t out_off = 0;
     int file_fd = -1;
-    uint64_t remaining = 0;   // upload: body bytes still expected
-    uint64_t received = 0;    // upload: body bytes written so far
-    off_t send_off = 0;       // download: next file offset to send
-    uint64_t file_size = 0;   // download: total size
+    bool uploading = false;
+    std::string name;
+    uint64_t base = 0;
+    uint64_t remaining = 0;
+    uint64_t received = 0;
     std::string part_path, final_path;
+    off_t send_off = 0;
+    uint64_t file_size = 0;
 };
 
 static std::string http(int code, const char* reason, const std::string& body) {
@@ -58,7 +63,24 @@ static bool valid_name(const std::string& n) {
     return true;
 }
 
-// Finds "name:" in an already lower-cased header block and returns its trimmed value.
+static bool parse_u64(const std::string& s, uint64_t& out) {
+    if (s.empty() || s.size() > 20) return false;
+    for (unsigned char ch : s)
+        if (!std::isdigit(ch)) return false;
+    errno = 0;
+    const unsigned long long v = std::strtoull(s.c_str(), nullptr, 10);
+    if (errno != 0) return false;
+    out = v;
+    return true;
+}
+
+static bool stat_size(const std::string& path, uint64_t& size) {
+    struct stat sb;
+    if (stat(path.c_str(), &sb) != 0 || !S_ISREG(sb.st_mode)) return false;
+    size = static_cast<uint64_t>(sb.st_size);
+    return true;
+}
+
 static bool header_value(const std::string& lower, const char* name, std::string& out) {
     const std::string key = std::string("\r\n") + name + ":";
     size_t p = lower.find(key);
@@ -67,30 +89,40 @@ static bool header_value(const std::string& lower, const char* name, std::string
     const size_t e = lower.find("\r\n", p);
     out = lower.substr(p, e == std::string::npos ? std::string::npos : e - p);
     const size_t a = out.find_first_not_of(" \t");
-    out = (a == std::string::npos) ? std::string() : out.substr(a);
+    if (a == std::string::npos) { out.clear(); return true; }
+    out.erase(0, a);
+    out.erase(out.find_last_not_of(" \t") + 1);
     return true;
 }
 
-// ---- upload ----------------------------------------------------------------
+static void release_upload(Conn& c) {
+    if (c.uploading) {
+        g_active.erase(c.name);
+        c.uploading = false;
+    }
+}
 
 static void fail_upload(Conn& c, int code, const char* reason, const std::string& msg) {
     if (c.file_fd >= 0) { close(c.file_fd); c.file_fd = -1; }
     unlink(c.part_path.c_str());
+    release_upload(c);
     respond(c, code, reason, msg);
 }
 
 static void finish_upload(Conn& c) {
     close(c.file_fd);
     c.file_fd = -1;
+    release_upload(c);
     if (rename(c.part_path.c_str(), c.final_path.c_str()) != 0) {
         unlink(c.part_path.c_str());
         respond(c, 500, "Internal Server Error", "rename failed\n");
         return;
     }
+    const uint64_t total = c.base + c.received;
     std::printf("stored %s (%llu bytes)\n", c.final_path.c_str(),
-                static_cast<unsigned long long>(c.received));
+                static_cast<unsigned long long>(total));
     std::fflush(stdout);
-    respond(c, 201, "Created", "stored " + std::to_string(c.received) + " bytes\n");
+    respond(c, 201, "Created", "stored " + std::to_string(total) + " bytes\n");
 }
 
 static void consume_body(Conn& c, const char* p, size_t n) {
@@ -113,30 +145,68 @@ static void consume_body(Conn& c, const char* p, size_t n) {
 
 static void start_upload(int fd, Conn& c, const std::string& name, const std::string& lower,
                          const std::string& body_start) {
+    std::string te;
+    if (header_value(lower, "transfer-encoding", te)) {
+        respond(c, 501, "Not Implemented", "chunked uploads are not supported, send Content-Length\n");
+        return;
+    }
+    if (g_active.count(name)) {
+        respond(c, 409, "Conflict", "another upload of this file is in progress\n");
+        return;
+    }
+
     std::string v;
+    uint64_t len = 0;
     if (!header_value(lower, "content-length", v)) {
         respond(c, 411, "Length Required", "Content-Length required\n");
         return;
     }
-    char* endp = nullptr;
-    errno = 0;
-    const unsigned long long len = std::strtoull(v.c_str(), &endp, 10);
-    if (v.empty() || *endp != '\0' || errno != 0) {
+    if (!parse_u64(v, len)) {
         respond(c, 400, "Bad Request", "bad Content-Length\n");
         return;
     }
-    if (len > kMaxFile) {
+
+    uint64_t offset = 0;
+    if (header_value(lower, "x-resume-offset", v) && !parse_u64(v, offset)) {
+        respond(c, 400, "Bad Request", "bad X-Resume-Offset\n");
+        return;
+    }
+    if (offset > kMaxFile || len > kMaxFile - offset) {
         respond(c, 413, "Payload Too Large", "file too large\n");
         return;
     }
 
     c.final_path = g_dir + "/" + name;
     c.part_path = c.final_path + ".part";
-    c.file_fd = open(c.part_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-    if (c.file_fd < 0) {
-        respond(c, 500, "Internal Server Error", "cannot open file\n");
-        return;
+
+    if (offset == 0) {
+        c.file_fd = open(c.part_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        if (c.file_fd < 0) {
+            respond(c, 500, "Internal Server Error", "cannot open file\n");
+            return;
+        }
+    } else {
+        c.file_fd = open(c.part_path.c_str(), O_WRONLY | O_CLOEXEC);
+        uint64_t have = 0;
+        struct stat sb;
+        if (c.file_fd >= 0 && fstat(c.file_fd, &sb) == 0) have = static_cast<uint64_t>(sb.st_size);
+        if (c.file_fd < 0 || have != offset) {
+            if (c.file_fd >= 0) { close(c.file_fd); c.file_fd = -1; }
+            respond(c, 409, "Conflict", "server has " + std::to_string(have) + " bytes of this upload\n");
+            return;
+        }
+        if (lseek(c.file_fd, static_cast<off_t>(offset), SEEK_SET) < 0) {
+            close(c.file_fd);
+            c.file_fd = -1;
+            respond(c, 500, "Internal Server Error", "seek failed\n");
+            return;
+        }
     }
+
+    c.name = name;
+    c.uploading = true;
+    g_active.insert(name);
+    c.base = offset;
     c.remaining = len;
     c.received = 0;
     c.st = St::Body;
@@ -147,12 +217,36 @@ static void start_upload(int fd, Conn& c, const std::string& name, const std::st
         static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
         send(fd, kContinue, sizeof(kContinue) - 1, MSG_NOSIGNAL);
     }
-    consume_body(c, body_start.data(), body_start.size());  // also handles len == 0
+    consume_body(c, body_start.data(), body_start.size());
 }
 
-// ---- download --------------------------------------------------------------
+static int parse_range(const std::string& v, uint64_t size, uint64_t& start, uint64_t& end) {
+    if (v.compare(0, 6, "bytes=") != 0) return 0;
+    const std::string spec = v.substr(6);
+    if (spec.find(',') != std::string::npos) return 0;
+    const size_t dash = spec.find('-');
+    if (dash == std::string::npos) return 0;
+    const std::string a = spec.substr(0, dash), b = spec.substr(dash + 1);
 
-static void start_download(Conn& c, const std::string& name) {
+    if (a.empty()) {
+        uint64_t n = 0;
+        if (!parse_u64(b, n) || n == 0 || size == 0) return -1;
+        if (n > size) n = size;
+        start = size - n;
+        end = size - 1;
+        return 1;
+    }
+    if (!parse_u64(a, start) || start >= size) return -1;
+    if (b.empty()) {
+        end = size - 1;
+    } else {
+        if (!parse_u64(b, end) || end < start) return -1;
+        if (end >= size) end = size - 1;
+    }
+    return 1;
+}
+
+static void start_download(Conn& c, const std::string& name, const std::string& lower, bool head_only) {
     const std::string path = g_dir + "/" + name;
     const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) { respond(c, 404, "Not Found", "not found\n"); return; }
@@ -162,18 +256,48 @@ static void start_download(Conn& c, const std::string& name) {
         respond(c, 404, "Not Found", "not found\n");
         return;
     }
-    c.file_fd = fd;
-    c.file_size = static_cast<uint64_t>(sb.st_size);
-    c.send_off = 0;
-    c.out = "HTTP/1.1 200 OK\r\n"
+    const uint64_t size = static_cast<uint64_t>(sb.st_size);
+
+    uint64_t start = 0, end = 0;
+    int pr = 0;
+    std::string rv;
+    if (header_value(lower, "range", rv)) pr = parse_range(rv, size, start, end);
+
+    if (pr < 0) {
+        close(fd);
+        c.out = "HTTP/1.1 416 Range Not Satisfiable\r\n"
+                "Content-Range: bytes */" + std::to_string(size) + "\r\n"
+                "Content-Length: 0\r\n"
+                "Connection: close\r\n\r\n";
+        c.out_off = 0;
+        c.st = St::Respond;
+        return;
+    }
+
+    const bool partial = (pr == 1);
+    if (!partial) start = 0;
+    const uint64_t len = partial ? (end - start + 1) : size;
+
+    c.out = std::string(partial ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") +
+            "Accept-Ranges: bytes\r\n"
             "Content-Type: application/octet-stream\r\n"
-            "Content-Length: " + std::to_string(c.file_size) + "\r\n"
-            "Connection: close\r\n\r\n";
+            "Content-Length: " + std::to_string(len) + "\r\n";
+    if (partial)
+        c.out += "Content-Range: bytes " + std::to_string(start) + "-" + std::to_string(end) +
+                 "/" + std::to_string(size) + "\r\n";
+    c.out += "Connection: close\r\n\r\n";
     c.out_off = 0;
+
+    if (head_only) {
+        close(fd);
+        c.st = St::Respond;
+        return;
+    }
+    c.file_fd = fd;
+    c.send_off = static_cast<off_t>(start);
+    c.file_size = start + len;
     c.st = St::SendFile;
 }
-
-// ---- request dispatch ------------------------------------------------------
 
 static void start_request(int fd, Conn& c, size_t hdr_end) {
     const std::string head = c.in.substr(0, hdr_end);
@@ -197,18 +321,27 @@ static void start_request(int fd, Conn& c, size_t hdr_end) {
 
     if (method == "GET" && path == "/health") {
         respond(c, 200, "OK", "ok\n");
+    } else if (path.compare(0, 8, "/status/") == 0) {
+        const std::string name = path.substr(8);
+        if (!valid_name(name)) { respond(c, 400, "Bad Request", "invalid file name\n"); return; }
+        uint64_t size = 0;
+        if (stat_size(g_dir + "/" + name, size))
+            respond(c, 200, "OK", "complete " + std::to_string(size) + "\n");
+        else if (stat_size(g_dir + "/" + name + ".part", size))
+            respond(c, 200, "OK", "partial " + std::to_string(size) + "\n");
+        else
+            respond(c, 200, "OK", "none 0\n");
     } else if (path.compare(0, 7, "/files/") == 0) {
         const std::string name = path.substr(7);
         if (!valid_name(name)) respond(c, 400, "Bad Request", "invalid file name\n");
         else if (method == "PUT") start_upload(fd, c, name, lower, body_start);
-        else if (method == "GET") start_download(c, name);
-        else respond(c, 405, "Method Not Allowed", "use PUT or GET\n");
+        else if (method == "GET") start_download(c, name, lower, false);
+        else if (method == "HEAD") start_download(c, name, lower, true);
+        else respond(c, 405, "Method Not Allowed", "use PUT, GET or HEAD\n");
     } else {
         respond(c, 404, "Not Found", "not found\n");
     }
 }
-
-// ---- output pump -----------------------------------------------------------
 
 static Flow pump_out(int fd, Conn& c) {
     while (c.out_off < c.out.size()) {
@@ -226,20 +359,18 @@ static Flow pump_out(int fd, Conn& c) {
             if (w > 0) continue;
             if (w < 0 && errno == EINTR) continue;
             if (w < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return Flow::Wait;
-            return Flow::Close;  // error, or the file shrank underneath us
+            return Flow::Close;
         }
     }
-    return Flow::Close;  // everything sent; we use Connection: close
+    return Flow::Close;
 }
 
 static void close_conn(int ep, int fd, std::unordered_map<int, Conn>& conns) {
     auto it = conns.find(fd);
     if (it != conns.end()) {
         Conn& c = it->second;
-        if (c.file_fd >= 0) {
-            close(c.file_fd);
-            if (c.st == St::Body) unlink(c.part_path.c_str());  // aborted upload
-        }
+        if (c.file_fd >= 0) close(c.file_fd);
+        release_upload(c);
         conns.erase(it);
     }
     epoll_ctl(ep, EPOLL_CTL_DEL, fd, nullptr);
