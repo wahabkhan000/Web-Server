@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include <cstring>
 #include "sha256.hpp"
 
 static volatile sig_atomic_t g_running = 1;
@@ -46,6 +47,11 @@ struct Conn {
     uint64_t hash_off = 0;
     uint64_t hash_size = 0;
     bool hash_armed = false;
+    bool chunk_mode = false;
+    uint64_t chunk_index = 0;
+    std::string chunk_expect;
+    std::string map_path;
+    dz::Sha256 chunk_hasher;
 };
 
 static std::string http(int code, const char* reason, const std::string& body) {
@@ -63,7 +69,11 @@ static void respond(Conn& c, int code, const char* reason, const std::string& bo
 
 static bool valid_name(const std::string& n) {
     if (n.empty() || n.size() > 128 || n[0] == '.') return false;
-    if (n.size() >= 5 && n.compare(n.size() - 5, 5, ".part") == 0) return false;
+    static const char* const kBadSuffix[] = {".part", ".map", ".chunks"};
+    for (const char* suf : kBadSuffix) {
+        const size_t sl = std::strlen(suf);
+        if (n.size() >= sl && n.compare(n.size() - sl, sl, suf) == 0) return false;
+    }
     for (unsigned char ch : n)
         if (!(std::isalnum(ch) || ch == '.' || ch == '_' || ch == '-')) return false;
     return true;
@@ -131,6 +141,73 @@ static void finish_upload(Conn& c) {
     respond(c, 201, "Created", "stored " + std::to_string(total) + " bytes\n");
 }
 
+constexpr size_t kMapHeader = 40;
+static const uint64_t kMinChunk = 1024;
+static const uint64_t kMaxChunk = 1ULL << 30;
+static const uint64_t kMaxChunks = 4194304;
+
+static uint64_t chunks_for(uint64_t size, uint64_t chunk) {
+    return (size + chunk - 1) / chunk;
+}
+
+static bool read_session(const std::string& map_path, uint64_t& size, uint64_t& chunk,
+                         std::string& flags) {
+    const int fd = open(map_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char head[kMapHeader + 1];
+    const ssize_t r = pread(fd, head, kMapHeader, 0);
+    if (r != static_cast<ssize_t>(kMapHeader)) {
+        close(fd);
+        return false;
+    }
+    head[kMapHeader] = '\0';
+    unsigned long long a = 0, b = 0;
+    if (std::sscanf(head, "%llu %llu", &a, &b) != 2 || b == 0 || a > kMaxFile) {
+        close(fd);
+        return false;
+    }
+    const uint64_t count = chunks_for(a, b);
+    if (count > kMaxChunks) {
+        close(fd);
+        return false;
+    }
+    flags.assign(static_cast<size_t>(count), '\0');
+    if (count > 0) {
+        const ssize_t n = pread(fd, &flags[0], static_cast<size_t>(count), static_cast<off_t>(kMapHeader));
+        if (n != static_cast<ssize_t>(count)) {
+            close(fd);
+            return false;
+        }
+    }
+    close(fd);
+    size = a;
+    chunk = b;
+    return true;
+}
+
+static void finish_chunk(Conn& c) {
+    close(c.file_fd);
+    c.file_fd = -1;
+    c.chunk_mode = false;
+    if (c.chunk_hasher.hex() != c.chunk_expect) {
+        respond(c, 422, "Unprocessable Entity", "chunk hash mismatch\n");
+        return;
+    }
+    const int mfd = open(c.map_path.c_str(), O_WRONLY | O_CLOEXEC);
+    if (mfd < 0) {
+        respond(c, 500, "Internal Server Error", "cannot open session map\n");
+        return;
+    }
+    const char one = 1;
+    const ssize_t w = pwrite(mfd, &one, 1, static_cast<off_t>(kMapHeader + c.chunk_index));
+    close(mfd);
+    if (w != 1) {
+        respond(c, 500, "Internal Server Error", "cannot update session map\n");
+        return;
+    }
+    respond(c, 200, "OK", "chunk " + std::to_string(c.chunk_index) + " stored\n");
+}
+
 static void consume_body(Conn& c, const char* p, size_t n) {
     if (static_cast<uint64_t>(n) > c.remaining) n = static_cast<size_t>(c.remaining);
     size_t done = 0;
@@ -144,9 +221,13 @@ static void consume_body(Conn& c, const char* p, size_t n) {
         }
         done += static_cast<size_t>(w);
     }
+    if (c.chunk_mode) c.chunk_hasher.update(p, n);
     c.remaining -= n;
     c.received += n;
-    if (c.remaining == 0) finish_upload(c);
+    if (c.remaining == 0) {
+        if (c.chunk_mode) finish_chunk(c);
+        else finish_upload(c);
+    }
 }
 
 static void start_upload(int fd, Conn& c, const std::string& name, const std::string& lower,
@@ -351,6 +432,156 @@ static void hash_step(Conn& c) {
     }
 }
 
+static void start_session(Conn& c, const std::string& name, const std::string& lower) {
+    std::string v;
+    uint64_t size = 0, chunk = 0;
+    if (!header_value(lower, "x-file-size", v) || !parse_u64(v, size) ||
+        !header_value(lower, "x-chunk-size", v) || !parse_u64(v, chunk)) {
+        respond(c, 400, "Bad Request", "X-File-Size and X-Chunk-Size required\n");
+        return;
+    }
+    if (size > kMaxFile || chunk < kMinChunk || chunk > kMaxChunk ||
+        chunks_for(size, chunk) > kMaxChunks) {
+        respond(c, 400, "Bad Request", "unsupported size or chunk size\n");
+        return;
+    }
+    const uint64_t count = chunks_for(size, chunk);
+    const std::string data_path = g_dir + "/" + name + ".chunks";
+    const std::string map_path = g_dir + "/" + name + ".map";
+
+    uint64_t osz = 0, och = 0;
+    std::string flags;
+    struct stat sb;
+    if (read_session(map_path, osz, och, flags) && osz == size && och == chunk &&
+        stat(data_path.c_str(), &sb) == 0 && static_cast<uint64_t>(sb.st_size) == size) {
+        const uint64_t have = static_cast<uint64_t>(std::count(flags.begin(), flags.end(), '\x01'));
+        respond(c, 200, "OK", "session resumed " + std::to_string(have) + "/" + std::to_string(count) + "\n");
+        return;
+    }
+
+    const int dfd = open(data_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (dfd < 0 || ftruncate(dfd, static_cast<off_t>(size)) != 0) {
+        if (dfd >= 0) close(dfd);
+        respond(c, 500, "Internal Server Error", "cannot create the data file\n");
+        return;
+    }
+    close(dfd);
+
+    const int mfd = open(map_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    char head[kMapHeader + 1];
+    std::snprintf(head, sizeof(head), "%020llu %018llu\n", static_cast<unsigned long long>(size),
+                  static_cast<unsigned long long>(chunk));
+    if (mfd < 0 || write(mfd, head, kMapHeader) != static_cast<ssize_t>(kMapHeader) ||
+        ftruncate(mfd, static_cast<off_t>(kMapHeader + count)) != 0) {
+        if (mfd >= 0) close(mfd);
+        respond(c, 500, "Internal Server Error", "cannot create the session map\n");
+        return;
+    }
+    close(mfd);
+    respond(c, 201, "Created", "session created 0/" + std::to_string(count) + "\n");
+}
+
+static void session_info(Conn& c, const std::string& name) {
+    uint64_t size = 0, chunk = 0;
+    std::string flags;
+    if (!read_session(g_dir + "/" + name + ".map", size, chunk, flags)) {
+        respond(c, 404, "Not Found", "no session\n");
+        return;
+    }
+    std::string body = "session " + std::to_string(size) + " " + std::to_string(chunk) + " " +
+                       std::to_string(flags.size()) + "\n";
+    for (char f : flags) body.push_back(f ? '1' : '0');
+    body.push_back('\n');
+    respond(c, 200, "OK", body);
+}
+
+static void start_chunk(int fd, Conn& c, const std::string& rest, const std::string& lower,
+                        const std::string& body_start) {
+    const size_t sl = rest.rfind('/');
+    if (sl == std::string::npos) {
+        respond(c, 400, "Bad Request", "use /chunks/<name>/<index>\n");
+        return;
+    }
+    const std::string name = rest.substr(0, sl);
+    uint64_t index = 0;
+    if (!valid_name(name) || !parse_u64(rest.substr(sl + 1), index)) {
+        respond(c, 400, "Bad Request", "bad name or chunk index\n");
+        return;
+    }
+    uint64_t size = 0, chunk = 0;
+    std::string flags;
+    if (!read_session(g_dir + "/" + name + ".map", size, chunk, flags)) {
+        respond(c, 404, "Not Found", "no session\n");
+        return;
+    }
+    if (index >= flags.size()) {
+        respond(c, 400, "Bad Request", "chunk index out of range\n");
+        return;
+    }
+    const uint64_t off = index * chunk;
+    const uint64_t want = std::min<uint64_t>(chunk, size - off);
+
+    std::string v;
+    uint64_t len = 0;
+    if (!header_value(lower, "content-length", v) || !parse_u64(v, len) || len != want) {
+        respond(c, 400, "Bad Request", "Content-Length must be " + std::to_string(want) + "\n");
+        return;
+    }
+    std::string expect;
+    if (!header_value(lower, "x-chunk-sha256", expect) || expect.size() != 64) {
+        respond(c, 400, "Bad Request", "X-Chunk-Sha256 required\n");
+        return;
+    }
+
+    const int dfd = open((g_dir + "/" + name + ".chunks").c_str(), O_WRONLY | O_CLOEXEC);
+    if (dfd < 0 || lseek(dfd, static_cast<off_t>(off), SEEK_SET) < 0) {
+        if (dfd >= 0) close(dfd);
+        respond(c, 404, "Not Found", "session data missing\n");
+        return;
+    }
+    c.file_fd = dfd;
+    c.chunk_mode = true;
+    c.chunk_index = index;
+    c.chunk_expect = expect;
+    c.map_path = g_dir + "/" + name + ".map";
+    c.chunk_hasher.reset();
+    c.remaining = want;
+    c.received = 0;
+    c.st = St::Body;
+
+    std::string cont;
+    if (body_start.empty() && header_value(lower, "expect", cont) &&
+        cont.find("100-continue") != std::string::npos) {
+        static const char kContinue[] = "HTTP/1.1 100 Continue\r\n\r\n";
+        send(fd, kContinue, sizeof(kContinue) - 1, MSG_NOSIGNAL);
+    }
+    consume_body(c, body_start.data(), body_start.size());
+}
+
+static void complete_session(Conn& c, const std::string& name) {
+    uint64_t size = 0, chunk = 0;
+    std::string flags;
+    const std::string map_path = g_dir + "/" + name + ".map";
+    if (!read_session(map_path, size, chunk, flags)) {
+        respond(c, 404, "Not Found", "no session\n");
+        return;
+    }
+    const uint64_t missing = static_cast<uint64_t>(std::count(flags.begin(), flags.end(), '\0'));
+    if (missing > 0) {
+        respond(c, 409, "Conflict", "missing " + std::to_string(missing) + " chunks\n");
+        return;
+    }
+    if (rename((g_dir + "/" + name + ".chunks").c_str(), (g_dir + "/" + name).c_str()) != 0) {
+        respond(c, 500, "Internal Server Error", "rename failed\n");
+        return;
+    }
+    unlink(map_path.c_str());
+    std::printf("stored %s/%s (%llu bytes, chunked)\n", g_dir.c_str(), name.c_str(),
+                static_cast<unsigned long long>(size));
+    std::fflush(stdout);
+    respond(c, 201, "Created", "stored " + std::to_string(size) + " bytes\n");
+}
+
 static void start_request(int fd, Conn& c, size_t hdr_end) {
     const std::string head = c.in.substr(0, hdr_end);
     const std::string body_start = c.in.substr(hdr_end + 4);
@@ -375,6 +606,18 @@ static void start_request(int fd, Conn& c, size_t hdr_end) {
         respond(c, 200, "OK", "ok\n");
     } else if (method == "GET" && path.compare(0, 6, "/hash/") == 0) {
         start_hash(c, path.substr(6));
+    } else if (path.compare(0, 10, "/sessions/") == 0) {
+        const std::string name = path.substr(10);
+        if (!valid_name(name)) respond(c, 400, "Bad Request", "invalid file name\n");
+        else if (method == "POST") start_session(c, name, lower);
+        else if (method == "GET") session_info(c, name);
+        else respond(c, 405, "Method Not Allowed", "use POST or GET\n");
+    } else if (method == "PUT" && path.compare(0, 8, "/chunks/") == 0) {
+        start_chunk(fd, c, path.substr(8), lower, body_start);
+    } else if (method == "POST" && path.compare(0, 10, "/complete/") == 0) {
+        const std::string name = path.substr(10);
+        if (!valid_name(name)) respond(c, 400, "Bad Request", "invalid file name\n");
+        else complete_session(c, name);
     } else if (path.compare(0, 8, "/status/") == 0) {
         const std::string name = path.substr(8);
         if (!valid_name(name)) { respond(c, 400, "Bad Request", "invalid file name\n"); return; }
