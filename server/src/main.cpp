@@ -17,6 +17,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include "sha256.hpp"
+
 static volatile sig_atomic_t g_running = 1;
 static void on_signal(int) { g_running = 0; }
 
@@ -24,7 +26,7 @@ static std::string g_dir = "data";
 static const unsigned long long kMaxFile = 1ULL << 40;
 static std::unordered_set<std::string> g_active;
 
-enum class St { Headers, Body, Respond, SendFile };
+enum class St { Headers, Body, Respond, SendFile, Hashing };
 enum class Flow { Wait, Close };
 
 struct Conn {
@@ -40,6 +42,10 @@ struct Conn {
     std::string part_path, final_path;
     off_t send_off = 0;
     uint64_t file_size = 0;
+    dz::Sha256 hasher;
+    uint64_t hash_off = 0;
+    uint64_t hash_size = 0;
+    bool hash_armed = false;
 };
 
 static std::string http(int code, const char* reason, const std::string& body) {
@@ -299,6 +305,52 @@ static void start_download(Conn& c, const std::string& name, const std::string& 
     c.st = St::SendFile;
 }
 
+static void start_hash(Conn& c, const std::string& name) {
+    if (!valid_name(name)) {
+        respond(c, 400, "Bad Request", "invalid file name\n");
+        return;
+    }
+    const int fd = open((g_dir + "/" + name).c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        respond(c, 404, "Not Found", "not found\n");
+        return;
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        close(fd);
+        respond(c, 404, "Not Found", "not found\n");
+        return;
+    }
+    c.file_fd = fd;
+    c.hash_off = 0;
+    c.hash_size = static_cast<uint64_t>(sb.st_size);
+    c.hasher.reset();
+    c.st = St::Hashing;
+}
+
+static void hash_step(Conn& c) {
+    static char buf[1 << 20];
+    const uint64_t left = c.hash_size - c.hash_off;
+    const size_t want = static_cast<size_t>(std::min<uint64_t>(sizeof(buf), left));
+    if (want > 0) {
+        const ssize_t r = pread(c.file_fd, buf, want, static_cast<off_t>(c.hash_off));
+        if (r < 0 && errno == EINTR) return;
+        if (r <= 0) {
+            close(c.file_fd);
+            c.file_fd = -1;
+            respond(c, 500, "Internal Server Error", "read failed\n");
+            return;
+        }
+        c.hasher.update(buf, static_cast<size_t>(r));
+        c.hash_off += static_cast<uint64_t>(r);
+    }
+    if (c.hash_off >= c.hash_size) {
+        close(c.file_fd);
+        c.file_fd = -1;
+        respond(c, 200, "OK", c.hasher.hex() + "\n");
+    }
+}
+
 static void start_request(int fd, Conn& c, size_t hdr_end) {
     const std::string head = c.in.substr(0, hdr_end);
     const std::string body_start = c.in.substr(hdr_end + 4);
@@ -321,6 +373,8 @@ static void start_request(int fd, Conn& c, size_t hdr_end) {
 
     if (method == "GET" && path == "/health") {
         respond(c, 200, "OK", "ok\n");
+    } else if (method == "GET" && path.compare(0, 6, "/hash/") == 0) {
+        start_hash(c, path.substr(6));
     } else if (path.compare(0, 8, "/status/") == 0) {
         const std::string name = path.substr(8);
         if (!valid_name(name)) { respond(c, 400, "Bad Request", "invalid file name\n"); return; }
@@ -411,7 +465,34 @@ int main(int argc, char** argv) {
 
     epoll_event evs[64];
     while (g_running) {
-        const int n = epoll_wait(ep, evs, 64, 500);
+        bool hashing = false;
+        {
+            std::vector<int> hfds;
+            for (auto& kv : conns)
+                if (kv.second.st == St::Hashing) hfds.push_back(kv.first);
+            for (int hfd : hfds) {
+                auto hit = conns.find(hfd);
+                if (hit == conns.end()) continue;
+                Conn& hc = hit->second;
+                hash_step(hc);
+                if (hc.st == St::Respond) {
+                    if (pump_out(hfd, hc) == Flow::Close) {
+                        close_conn(ep, hfd, conns);
+                    } else {
+                        epoll_event oe{};
+                        oe.events = EPOLLOUT;
+                        oe.data.fd = hfd;
+                        epoll_ctl(ep, EPOLL_CTL_MOD, hfd, &oe);
+                    }
+                }
+            }
+            for (auto& kv : conns)
+                if (kv.second.st == St::Hashing) {
+                    hashing = true;
+                    break;
+                }
+        }
+        const int n = epoll_wait(ep, evs, 64, hashing ? 0 : 500);
         if (n < 0) {
             if (errno == EINTR) continue;
             std::perror("epoll_wait");
@@ -439,6 +520,7 @@ int main(int argc, char** argv) {
             Conn& c = it->second;
 
             if (ev & (EPOLLERR | EPOLLHUP)) { close_conn(ep, fd, conns); continue; }
+            if (c.st == St::Hashing && (ev & EPOLLRDHUP)) { close_conn(ep, fd, conns); continue; }
 
             if ((ev & EPOLLIN) && (c.st == St::Headers || c.st == St::Body)) {
                 char buf[65536];
@@ -459,6 +541,14 @@ int main(int argc, char** argv) {
                 } else {
                     consume_body(c, buf, static_cast<size_t>(r));
                 }
+            }
+
+            if (c.st == St::Hashing && !c.hash_armed) {
+                epoll_event he{};
+                he.events = EPOLLRDHUP;
+                he.data.fd = fd;
+                epoll_ctl(ep, EPOLL_CTL_MOD, fd, &he);
+                c.hash_armed = true;
             }
 
             if (c.st == St::Respond || c.st == St::SendFile) {
