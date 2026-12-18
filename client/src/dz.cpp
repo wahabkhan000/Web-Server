@@ -16,6 +16,8 @@
 #include <utility>
 #include <vector>
 
+#include <atomic>
+#include <thread>
 #include "sha256.hpp"
 
 using Clock = std::chrono::steady_clock;
@@ -23,6 +25,8 @@ using Clock = std::chrono::steady_clock;
 static const int kRetries = 20;
 static double g_rate = 0.0;
 static int g_timeout_s = 30;
+static int g_threads = 4;
+static uint64_t g_chunk = 8ULL << 20;
 
 struct Server {
     std::string host = "127.0.0.1";
@@ -494,6 +498,278 @@ static int cmd_get(const Server& s, const std::string& name, std::string out) {
     return 1;
 }
 
+static const int kChunkRetries = 8;
+
+struct ChunkJob {
+    ChunkJob(const Server& srv, const std::string& nm, int fd, uint64_t sz, uint64_t ck)
+        : s(srv), name(nm), file_fd(fd), size(sz), chunk(ck) {}
+    const Server& s;
+    const std::string& name;
+    int file_fd;
+    uint64_t size;
+    uint64_t chunk;
+    double rate = 0.0;
+    std::vector<uint64_t> pending;
+    std::atomic<size_t> next{0};
+    std::atomic<uint64_t> done_bytes{0};
+    std::atomic<bool> failed{false};
+    std::atomic<int> active{0};
+};
+
+static bool request_with(const Server& s, const char* method, const std::string& path,
+                         const std::string& extra, Response& r) {
+    const int fd = connect_to(s);
+    if (fd < 0) return false;
+    const std::string req = build_req(method, path, s, extra);
+    bool ok = send_all(fd, req.data(), req.size());
+    std::string left;
+    if (ok) ok = read_head(fd, r, left);
+    if (ok) read_small_body(fd, r, left);
+    close(fd);
+    return ok;
+}
+
+static bool send_chunk(const Server& s, const std::string& name, uint64_t index, const char* data,
+                       size_t len, const std::string& hash, double rate, int& status) {
+    status = 0;
+    const int fd = connect_to(s);
+    if (fd < 0) return false;
+    const std::string extra =
+        "Content-Length: " + std::to_string(len) + "\r\nX-Chunk-Sha256: " + hash + "\r\n";
+    const std::string req = build_req("PUT", "/chunks/" + name + "/" + std::to_string(index), s, extra);
+    bool ok = send_all(fd, req.data(), req.size());
+    size_t sent = 0;
+    const auto t0 = Clock::now();
+    while (ok && sent < len) {
+        const size_t n = std::min<size_t>(1 << 18, len - sent);
+        if (!send_all(fd, data + sent, n)) {
+            ok = false;
+            break;
+        }
+        sent += n;
+        if (rate > 0) {
+            const double target = static_cast<double>(sent) / (rate * 1048576.0);
+            const double actual = std::chrono::duration<double>(Clock::now() - t0).count();
+            if (target > actual) usleep(static_cast<useconds_t>((target - actual) * 1e6));
+        }
+    }
+    Response r;
+    std::string left;
+    const bool got = read_head(fd, r, left);
+    close(fd);
+    if (!got) return false;
+    status = r.status;
+    return r.status == 200;
+}
+
+static void chunk_worker(ChunkJob& j) {
+    std::vector<char> buf(static_cast<size_t>(j.chunk));
+    for (;;) {
+        if (j.failed.load()) return;
+        const size_t k = j.next.fetch_add(1);
+        if (k >= j.pending.size()) return;
+        const uint64_t index = j.pending[k];
+        const uint64_t off = index * j.chunk;
+        const size_t len = static_cast<size_t>(std::min<uint64_t>(j.chunk, j.size - off));
+
+        size_t got = 0;
+        bool read_ok = true;
+        while (got < len) {
+            const ssize_t r = pread(j.file_fd, buf.data() + got, len - got, static_cast<off_t>(off + got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                read_ok = false;
+                break;
+            }
+            got += static_cast<size_t>(r);
+        }
+        if (!read_ok) {
+            std::fprintf(stderr, "\nread error on the local file\n");
+            j.failed = true;
+            return;
+        }
+
+        dz::Sha256 h;
+        h.update(buf.data(), len);
+        const std::string hash = h.hex();
+
+        bool done = false;
+        for (int attempt = 1; attempt <= kChunkRetries; ++attempt) {
+            int status = 0;
+            if (send_chunk(j.s, j.name, index, buf.data(), len, hash, j.rate, status)) {
+                done = true;
+                break;
+            }
+            if (status == 400 || status == 404) break;
+            if (attempt < kChunkRetries) usleep(static_cast<useconds_t>(500000 * attempt));
+        }
+        if (!done) {
+            j.failed = true;
+            return;
+        }
+        j.done_bytes.fetch_add(len);
+    }
+}
+
+static void print_live(uint64_t done, uint64_t total, uint64_t base, double secs) {
+    const double mib = static_cast<double>(done - base) / 1048576.0;
+    const double rate = secs > 0 ? mib / secs : 0.0;
+    const double pct = total ? 100.0 * static_cast<double>(done) / static_cast<double>(total) : 100.0;
+    std::fprintf(stderr, "\rupload %6.2f%%  %.1f / %.1f MiB  %.1f MiB/s   ", pct,
+                 static_cast<double>(done) / 1048576.0, static_cast<double>(total) / 1048576.0, rate);
+}
+
+static int cmd_cput(const Server& s, const std::string& path, std::string name, bool force) {
+    const int file_fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (file_fd < 0) {
+        std::fprintf(stderr, "cannot open %s: %s\n", path.c_str(), std::strerror(errno));
+        return 1;
+    }
+    struct stat sb;
+    if (fstat(file_fd, &sb) != 0 || !S_ISREG(sb.st_mode)) {
+        std::fprintf(stderr, "%s is not a regular file\n", path.c_str());
+        close(file_fd);
+        return 1;
+    }
+    const uint64_t size = static_cast<uint64_t>(sb.st_size);
+    if (name.empty()) {
+        const size_t sl = path.find_last_of('/');
+        name = (sl == std::string::npos) ? path : path.substr(sl + 1);
+    }
+
+    std::string local_hash;
+    if (!hash_fd(file_fd, size, "hashing", local_hash)) {
+        std::fprintf(stderr, "cannot read %s\n", path.c_str());
+        close(file_fd);
+        return 1;
+    }
+    std::printf("sha256 %s\n", local_hash.c_str());
+
+    Remote rem;
+    if (!force && remote_status(s, name, rem) == 0 && rem.kind == "complete" && rem.size == size) {
+        std::string existing;
+        if (remote_hash(s, name, existing) == 0 && existing == local_hash) {
+            std::printf("already on the server with an identical hash, nothing to do\n");
+            close(file_fd);
+            return 0;
+        }
+    }
+
+    const uint64_t count = (size + g_chunk - 1) / g_chunk;
+    std::string bits;
+    bool session_ok = false;
+    for (int attempt = 1; attempt <= 5 && !session_ok; ++attempt) {
+        Response r;
+        const std::string extra = "X-File-Size: " + std::to_string(size) +
+                                  "\r\nX-Chunk-Size: " + std::to_string(g_chunk) +
+                                  "\r\nContent-Length: 0\r\n";
+        Response q;
+        if (!request_with(s, "POST", "/sessions/" + name, extra, r) ||
+            !request_with(s, "GET", "/sessions/" + name, "", q)) {
+            std::fprintf(stderr, "cannot reach the server, retrying in 2 s\n");
+            sleep(2);
+            continue;
+        }
+        if (r.status != 200 && r.status != 201) {
+            std::fprintf(stderr, "the server refused the session (%d): %s", r.status, r.body.c_str());
+            close(file_fd);
+            return 1;
+        }
+        unsigned long long ssz = 0, sck = 0, scount = 0;
+        if (q.status != 200 ||
+            std::sscanf(q.body.c_str(), "session %llu %llu %llu", &ssz, &sck, &scount) != 3 ||
+            ssz != size || sck != g_chunk || scount != count) {
+            std::fprintf(stderr, "unexpected session answer\n");
+            close(file_fd);
+            return 1;
+        }
+        const size_t nl = q.body.find('\n');
+        if (nl == std::string::npos || q.body.size() < nl + 1 + count) {
+            std::fprintf(stderr, "the chunk list is too large, use a bigger --chunk\n");
+            close(file_fd);
+            return 1;
+        }
+        bits = q.body.substr(nl + 1, static_cast<size_t>(count));
+        session_ok = true;
+    }
+    if (!session_ok) {
+        std::fprintf(stderr, "giving up\n");
+        close(file_fd);
+        return 1;
+    }
+
+    ChunkJob job(s, name, file_fd, size, g_chunk);
+    uint64_t already = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        const uint64_t len = std::min<uint64_t>(g_chunk, size - i * g_chunk);
+        if (bits[static_cast<size_t>(i)] == '1') already += len;
+        else job.pending.push_back(i);
+    }
+    const int nthreads = job.pending.empty() ? 0 : std::min<int>(g_threads, static_cast<int>(job.pending.size()));
+    job.rate = (g_rate > 0 && nthreads > 0) ? g_rate / nthreads : 0.0;
+    std::fprintf(stderr, "%zu of %llu chunks to send, %.2f MiB each, %d threads\n", job.pending.size(),
+                 static_cast<unsigned long long>(count), static_cast<double>(g_chunk) / 1048576.0, nthreads);
+
+    if (nthreads > 0) {
+        job.active = nthreads;
+        std::vector<std::thread> pool;
+        for (int i = 0; i < nthreads; ++i)
+            pool.emplace_back([&job]() {
+                chunk_worker(job);
+                job.active.fetch_sub(1);
+            });
+        const auto t0 = Clock::now();
+        while (job.active.load() > 0) {
+            print_live(already + job.done_bytes.load(), size, already,
+                       std::chrono::duration<double>(Clock::now() - t0).count());
+            usleep(200000);
+        }
+        for (auto& t : pool) t.join();
+        print_live(already + job.done_bytes.load(), size, already,
+                   std::chrono::duration<double>(Clock::now() - t0).count());
+        std::fputc('\n', stderr);
+        if (job.failed.load()) {
+            std::fprintf(stderr, "some chunks failed; run the same command again to resume, the server keeps the finished ones\n");
+            close(file_fd);
+            return 1;
+        }
+    }
+
+    bool completed = false;
+    for (int attempt = 1; attempt <= 3 && !completed; ++attempt) {
+        Response r;
+        if (!request_with(s, "POST", "/complete/" + name, "Content-Length: 0\r\n", r)) {
+            sleep(2);
+            continue;
+        }
+        if (r.status == 201 || (r.status == 404 && attempt > 1)) {
+            completed = true;
+            break;
+        }
+        std::fprintf(stderr, "completing failed (%d): %s", r.status, r.body.c_str());
+        close(file_fd);
+        return 1;
+    }
+    close(file_fd);
+    if (!completed) {
+        std::fprintf(stderr, "could not complete the upload, run the command again\n");
+        return 1;
+    }
+
+    std::string rh;
+    if (remote_hash(s, name, rh) != 0) {
+        std::fprintf(stderr, "uploaded, but the hash could not be verified\n");
+        return 1;
+    }
+    if (rh != local_hash) {
+        std::fprintf(stderr, "HASH MISMATCH: the server's copy differs from your file\n");
+        return 1;
+    }
+    std::printf("uploaded %s (%llu bytes), sha256 verified\n", name.c_str(),
+                static_cast<unsigned long long>(size));
+    return 0;
+}
+
 static bool parse_server(const std::string& v, Server& s) {
     const size_t c = v.rfind(':');
     if (c == std::string::npos) {
@@ -514,6 +790,7 @@ static int usage() {
         "  status <name>          show what the server holds for a name\n"
         "  hash <name>            show the SHA-256 the server computes for a file\n"
         "  sha256 <file>          show the SHA-256 of a local file\n"
+        "  cput <file> [name]     parallel chunked upload (--threads N, --chunk MiB)\n"
         "the server can also be set with the DZ_SERVER environment variable\n",
         stderr);
     return 2;
@@ -540,6 +817,10 @@ int main(int argc, char** argv) {
             force = true;
         } else if (a == "--rate" && i + 1 < argc) {
             g_rate = std::atof(argv[++i]);
+        } else if (a == "--threads" && i + 1 < argc) {
+            g_threads = std::min(64, std::max(1, std::atoi(argv[++i])));
+        } else if (a == "--chunk" && i + 1 < argc) {
+            g_chunk = static_cast<uint64_t>(std::max(0.001, std::atof(argv[++i])) * 1048576.0);
         } else {
             args.push_back(a);
         }
@@ -551,6 +832,8 @@ int main(int argc, char** argv) {
         return cmd_put(s, args[1], args.size() == 3 ? args[2] : std::string(), force);
     if (cmd == "get" && (args.size() == 2 || args.size() == 3))
         return cmd_get(s, args[1], args.size() == 3 ? args[2] : std::string());
+    if (cmd == "cput" && (args.size() == 2 || args.size() == 3))
+        return cmd_cput(s, args[1], args.size() == 3 ? args[2] : std::string(), force);
     if (cmd == "sha256" && args.size() == 2) {
         const int hf = open(args[1].c_str(), O_RDONLY | O_CLOEXEC);
         struct stat hsb;
