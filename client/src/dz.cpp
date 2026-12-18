@@ -16,10 +16,13 @@
 #include <utility>
 #include <vector>
 
+#include "sha256.hpp"
+
 using Clock = std::chrono::steady_clock;
 
 static const int kRetries = 20;
 static double g_rate = 0.0;
+static int g_timeout_s = 30;
 
 struct Server {
     std::string host = "127.0.0.1";
@@ -89,7 +92,7 @@ static int connect_to(const Server& s) {
         fd = socket(p->ai_family, p->ai_socktype, p->ai_protocol);
         if (fd < 0) continue;
         timeval tv{};
-        tv.tv_sec = 30;
+        tv.tv_sec = g_timeout_s;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         if (connect(fd, p->ai_addr, p->ai_addrlen) == 0) break;
@@ -193,6 +196,37 @@ static int remote_status(const Server& s, const std::string& name, Remote& out) 
     return 0;
 }
 
+static bool hash_fd(int fd, uint64_t size, const char* label, std::string& out) {
+    dz::Sha256 h;
+    std::vector<char> buf(1 << 20);
+    Progress prog(label, size, 0);
+    uint64_t pos = 0;
+    while (pos < size) {
+        const size_t want = static_cast<size_t>(std::min<uint64_t>(buf.size(), size - pos));
+        const ssize_t r = pread(fd, buf.data(), want, static_cast<off_t>(pos));
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) return false;
+        h.update(buf.data(), static_cast<size_t>(r));
+        pos += static_cast<uint64_t>(r);
+        prog.add(static_cast<uint64_t>(r));
+    }
+    prog.finish();
+    out = h.hex();
+    return true;
+}
+
+static int remote_hash(const Server& s, const std::string& name, std::string& out) {
+    Response r;
+    g_timeout_s = 7200;
+    const bool ok = simple_request(s, "GET", "/hash/" + name, r);
+    g_timeout_s = 30;
+    if (!ok) return 1;
+    if (r.status == 404) return 2;
+    if (r.status != 200 || r.body.size() < 64) return 1;
+    out = r.body.substr(0, 64);
+    return 0;
+}
+
 static int put_attempt(const Server& s, const std::string& name, int file_fd, uint64_t size,
                        uint64_t offset) {
     const int fd = connect_to(s);
@@ -253,6 +287,13 @@ static int cmd_put(const Server& s, const std::string& path, std::string name, b
         return 1;
     }
     const uint64_t size = static_cast<uint64_t>(sb.st_size);
+    std::string local_hash;
+    if (!hash_fd(file_fd, size, "hashing", local_hash)) {
+        std::fprintf(stderr, "cannot read %s\n", path.c_str());
+        close(file_fd);
+        return 1;
+    }
+    std::printf("sha256 %s\n", local_hash.c_str());
     if (name.empty()) {
         const size_t sl = path.find_last_of('/');
         name = (sl == std::string::npos) ? path : path.substr(sl + 1);
@@ -268,8 +309,10 @@ static int cmd_put(const Server& s, const std::string& path, std::string name, b
         }
         if (st == 0) {
             uint64_t offset = 0;
-            if (rem.kind == "complete" && !force && rem.size == size) {
-                std::printf("already on the server with the same size, skipping (use -f to upload again)\n");
+            std::string existing;
+            if (rem.kind == "complete" && !force && rem.size == size &&
+                remote_hash(s, name, existing) == 0 && existing == local_hash) {
+                std::printf("already on the server with an identical hash, nothing to do\n");
                 close(file_fd);
                 return 0;
             }
@@ -278,7 +321,19 @@ static int cmd_put(const Server& s, const std::string& path, std::string name, b
                 std::fprintf(stderr, "resuming from byte %llu\n", static_cast<unsigned long long>(offset));
             const int result = put_attempt(s, name, file_fd, size, offset);
             if (result == 0) {
-                std::printf("uploaded %s (%llu bytes)\n", name.c_str(), static_cast<unsigned long long>(size));
+                std::string rh;
+                const int hr = remote_hash(s, name, rh);
+                if (hr != 0) {
+                    std::fprintf(stderr, "uploaded, but the hash could not be verified\n");
+                    close(file_fd);
+                    return 1;
+                }
+                if (rh != local_hash) {
+                    std::fprintf(stderr, "HASH MISMATCH: the server's copy differs from your file\n");
+                    close(file_fd);
+                    return 1;
+                }
+                std::printf("uploaded %s (%llu bytes), sha256 verified\n", name.c_str(), static_cast<unsigned long long>(size));
                 close(file_fd);
                 return 0;
             }
@@ -408,6 +463,20 @@ static int cmd_get(const Server& s, const std::string& name, std::string out) {
             std::fprintf(stderr, "resuming from byte %llu\n", static_cast<unsigned long long>(have));
         const int result = get_attempt(s, name, part, total, have);
         if (result == 0) {
+            const int pfd = open(part.c_str(), O_RDONLY | O_CLOEXEC);
+            std::string lh, rh;
+            const bool lok = pfd >= 0 && hash_fd(pfd, total, "verifying", lh);
+            if (pfd >= 0) close(pfd);
+            const int hr = remote_hash(s, name, rh);
+            if (!lok || hr != 0) {
+                std::fprintf(stderr, "could not verify the download, the .part file is kept\n");
+                return 1;
+            }
+            if (lh != rh) {
+                std::fprintf(stderr, "HASH MISMATCH, deleting the corrupt download\n");
+                unlink(part.c_str());
+                return 1;
+            }
             if (rename(part.c_str(), out.c_str()) != 0) {
                 std::perror("rename");
                 return 1;
@@ -443,6 +512,8 @@ static int usage() {
         "  put <file> [name]      upload a file, resuming if possible\n"
         "  get <name> [outfile]   download a file, resuming if possible\n"
         "  status <name>          show what the server holds for a name\n"
+        "  hash <name>            show the SHA-256 the server computes for a file\n"
+        "  sha256 <file>          show the SHA-256 of a local file\n"
         "the server can also be set with the DZ_SERVER environment variable\n",
         stderr);
     return 2;
@@ -480,6 +551,30 @@ int main(int argc, char** argv) {
         return cmd_put(s, args[1], args.size() == 3 ? args[2] : std::string(), force);
     if (cmd == "get" && (args.size() == 2 || args.size() == 3))
         return cmd_get(s, args[1], args.size() == 3 ? args[2] : std::string());
+    if (cmd == "sha256" && args.size() == 2) {
+        const int hf = open(args[1].c_str(), O_RDONLY | O_CLOEXEC);
+        struct stat hsb;
+        std::string hx;
+        if (hf < 0 || fstat(hf, &hsb) != 0 || !S_ISREG(hsb.st_mode) ||
+            !hash_fd(hf, static_cast<uint64_t>(hsb.st_size), "hashing", hx)) {
+            std::fprintf(stderr, "cannot hash %s\n", args[1].c_str());
+            return 1;
+        }
+        close(hf);
+        std::printf("%s  %s\n", hx.c_str(), args[1].c_str());
+        return 0;
+    }
+    if (cmd == "hash" && args.size() == 2) {
+        std::string rh;
+        const int hr = remote_hash(s, args[1], rh);
+        if (hr == 0) {
+            std::printf("%s  %s\n", rh.c_str(), args[1].c_str());
+            return 0;
+        }
+        if (hr == 2) std::fprintf(stderr, "not on the server\n");
+        else std::fprintf(stderr, "cannot reach the server\n");
+        return 1;
+    }
     if (cmd == "status" && args.size() == 2) {
         Remote rem;
         const int st = remote_status(s, args[1], rem);
