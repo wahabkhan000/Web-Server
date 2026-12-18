@@ -1,4 +1,4 @@
-# dzolvask
+# Dzolvask
 
 A file-transfer server written in C++17 on Linux, built from raw sockets and epoll with no frameworks. It is designed so that a 1 KB file and a multi-gigabyte file are handled the same way: streamed to and from disk, never loaded into memory.
 
